@@ -32,6 +32,46 @@ from .config import settings
 # state saves, balance calls, or status checks on asyncio's shared thread pool
 ORDER_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="order-io")
 
+# Polymarket Protocol V2 contracts (Polygon, Chain ID 137)
+PUSD_ADDRESS = "0xC011a7E12a19f7B1f670d46F03B03f3342E82DFB"
+EXCHANGE_V3_ADDRESS = "0xe3333700cA9d93003F00f0F71f8515005F6c00Aa"
+POSITION_MANAGER_V2_ADDRESS = "0x006F54F7f9A22e0000CC2AB60031000000ae9fEF"
+ROUTER_V2_ADDRESS = "0x12121212006e4CD160D18e3f00711DA5c3372600"
+
+
+def _is_protocol_v2_condition(condition_id: str) -> bool:
+    """True for Polymarket Protocol V2 condition IDs (bytes31, or bytes32 with bits 40..103 == 0)."""
+    if not condition_id:
+        return False
+    h = str(condition_id).strip().lower()
+    if h.startswith("0x"):
+        h = h[2:]
+    if len(h) == 62:
+        try:
+            b = bytes.fromhex(h)
+            return any(b)
+        except ValueError:
+            return False
+    if len(h) == 64:
+        try:
+            b = bytes.fromhex(h)
+            return any(b) and all(x == 0 for x in b[19:27])
+        except ValueError:
+            return False
+    return False
+
+
+def _condition_id_to_bytes31(condition_id: str) -> bytes:
+    h = str(condition_id).strip().lower()
+    if h.startswith("0x"):
+        h = h[2:]
+    b = bytes.fromhex(h)
+    if len(b) == 31:
+        return b
+    if len(b) == 32:
+        return b[:31]
+    raise ValueError(f"Expected 31 or 32 bytes for condition_id, got {len(b)}")
+
 
 def _tx_hash(tx: Any) -> str:
     """FIX: redeem log. The relayer calls give back the whole transaction receipt; this is its hash
@@ -691,6 +731,56 @@ class ClobTrader:
                 self.clob = None
                 return False
 
+    def _ensure_v2_approvals(self) -> int:
+        """Ensure pUSD -> ExchangeV3 and PositionManager -> ExchangeV3/RouterV2 approvals exist."""
+        if not self.gasless or not self.funder or not hasattr(self.gasless, "_execute_calls"):
+            return 0
+        try:
+            from eth_abi import encode as abi_encode
+            from eth_utils import keccak
+            w3 = getattr(self.gasless, "w3", None)
+            wallet = self.funder
+            calls: List[Dict[str, Any]] = []
+
+            need_pusd = True
+            need_pm_ex = True
+            need_pm_router = True
+            if w3 is not None:
+                try:
+                    allow_sel = keccak(b"allowance(address,address)")[:4]
+                    raw = w3.eth.call({"to": PUSD_ADDRESS, "data": "0x" + (allow_sel + abi_encode(["address", "address"], [wallet, EXCHANGE_V3_ADDRESS])).hex()})
+                    need_pusd = int.from_bytes(raw, "big") < (10 ** 18)
+                except Exception:
+                    pass
+                try:
+                    op_sel = keccak(b"isApprovedForAll(address,address)")[:4]
+                    raw_ex = w3.eth.call({"to": POSITION_MANAGER_V2_ADDRESS, "data": "0x" + (op_sel + abi_encode(["address", "address"], [wallet, EXCHANGE_V3_ADDRESS])).hex()})
+                    need_pm_ex = int.from_bytes(raw_ex, "big") == 0
+                    raw_rt = w3.eth.call({"to": POSITION_MANAGER_V2_ADDRESS, "data": "0x" + (op_sel + abi_encode(["address", "address"], [wallet, ROUTER_V2_ADDRESS])).hex()})
+                    need_pm_router = int.from_bytes(raw_rt, "big") == 0
+                except Exception:
+                    pass
+
+            if need_pusd:
+                sel = keccak(b"approve(address,uint256)")[:4]
+                data = "0x" + (sel + abi_encode(["address", "uint256"], [EXCHANGE_V3_ADDRESS, (1 << 256) - 1])).hex()
+                calls.append({"to": PUSD_ADDRESS, "data": data, "value": 0})
+            if need_pm_ex:
+                sel = keccak(b"setApprovalForAll(address,bool)")[:4]
+                data = "0x" + (sel + abi_encode(["address", "bool"], [EXCHANGE_V3_ADDRESS, True])).hex()
+                calls.append({"to": POSITION_MANAGER_V2_ADDRESS, "data": data, "value": 0})
+            if need_pm_router:
+                sel = keccak(b"setApprovalForAll(address,bool)")[:4]
+                data = "0x" + (sel + abi_encode(["address", "bool"], [ROUTER_V2_ADDRESS, True])).hex()
+                calls.append({"to": POSITION_MANAGER_V2_ADDRESS, "data": data, "value": 0})
+
+            if calls:
+                self.gasless._execute_calls(calls, "Set Protocol V2 Approvals", metadata="set_v2_approvals")
+            return len(calls)
+        except Exception as e:
+            self._log(f"Protocol V2 approval note: {type(e).__name__}: {e}")
+            return 0
+
     def ensure_setup(self) -> Dict[str, Any]:
         """One-time gasless on-chain setup: deploy the deposit wallet (if needed) and
         set token approvals, sponsored by the relayer key. Required once before the
@@ -703,8 +793,9 @@ class ClobTrader:
             return {"ok": False, "error": "missing_relayer_api_key"}
         try:
             receipts = self.gasless.set_all_approvals()
+            v2_n = self._ensure_v2_approvals()
             self._approvals_done = True
-            return {"ok": True, "approvals": len(receipts or [])}
+            return {"ok": True, "approvals": len(receipts or []) + v2_n}
         except Exception as e:
             return {"ok": False, "error": f"{type(e).__name__}: {e}"}
 
@@ -1364,17 +1455,37 @@ class ClobTrader:
     def redeem(self, condition_id: str, amounts, neg_risk: bool = False) -> Dict[str, Any]:
         """Redeem a resolved position into pUSD.
 
-        `amounts` is the per-outcome share list the CTF expects ([up, down]); the
-        losing leg is simply zero.
+        Supports both Protocol V2 markets (via Router.redeem(bytes31,uint256,uint256))
+        and legacy V1 CTF markets (via gasless.redeem_position).
         """
         if not condition_id:
             return {"ok": False, "error": "missing_condition_id"}
         if not self.ensure_ready():
             return {"ok": False, "error": self.last_error or "client_not_ready"}
-        if not hasattr(self.gasless, "redeem_position"):
-            return {"ok": False, "error": "redeem_unsupported_by_client"}
         try:
             amts = [float(a) for a in (amounts if isinstance(amounts, (list, tuple)) else [amounts])]
+            if _is_protocol_v2_condition(condition_id):
+                if not hasattr(self.gasless, "_execute_calls"):
+                    return {"ok": False, "error": "redeem_v2_unsupported_by_client"}
+                from eth_abi import encode as abi_encode
+                from eth_utils import keccak
+                self._ensure_v2_approvals()
+                cid31 = _condition_id_to_bytes31(condition_id)
+                sel = keccak(b"redeem(bytes31,uint256,uint256)")[:4]
+                calls: List[Dict[str, Any]] = []
+                for idx, amt in enumerate(amts):
+                    atomic = int(round(max(0.0, amt) * 1e6))
+                    if atomic > 0:
+                        data = "0x" + (sel + abi_encode(["bytes31", "uint256", "uint256"], [cid31, idx, atomic])).hex()
+                        calls.append({"to": ROUTER_V2_ADDRESS, "data": data, "value": 0})
+                if not calls:
+                    return {"ok": False, "error": "zero_redeem_amount"}
+                receipts = self.gasless._execute_calls(calls, "Redeem Protocol V2 Position", metadata="redeem_v2")
+                tx = receipts[-1] if isinstance(receipts, list) and receipts else receipts
+                return {"ok": True, "tx": _tx_hash(tx)}
+
+            if not hasattr(self.gasless, "redeem_position"):
+                return {"ok": False, "error": "redeem_unsupported_by_client"}
             tx = self.gasless.redeem_position(condition_id, amts, neg_risk)
             return {"ok": True, "tx": _tx_hash(tx)}
         except Exception as e:

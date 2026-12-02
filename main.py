@@ -896,13 +896,28 @@ _next_market: Dict[str, Any] = {"start_ms": None, "market": None, "tokens": [], 
 _next_market_busy = False
 
 
+def _raw_market_token_ids(market: Dict[str, Any]):
+    """Protocol V2 markets (version == 'v2') expose positionIds; fall back to clobTokenIds."""
+    ver = str(market.get("version") or "").lower()
+    raw = (
+        (market.get("positionIds") or market.get("clobTokenIds") or [])
+        if ver == "v2"
+        else (market.get("clobTokenIds") or market.get("positionIds") or [])
+    )
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except Exception:
+            raw = []
+    return raw if isinstance(raw, list) else []
+
+
 def _token_ids_of(market: Dict[str, Any]):
     """(up token, down token) of a market."""
     outcomes = market.get("outcomes", [])
-    ids = market.get("clobTokenIds", [])
+    ids = _raw_market_token_ids(market)
     try:
         outcomes = json.loads(outcomes) if isinstance(outcomes, str) else outcomes
-        ids = json.loads(ids) if isinstance(ids, str) else ids
     except Exception:
         return None, None
     up = down = None
@@ -1104,9 +1119,7 @@ async def fetch_snapshot_for_market(market: Optional[Dict[str, Any]]) -> Dict[st
     if isinstance(outcomes, str):
         outcomes = json.loads(outcomes)
 
-    clob_token_ids = market.get("clobTokenIds", [])
-    if isinstance(clob_token_ids, str):
-        clob_token_ids = json.loads(clob_token_ids)
+    clob_token_ids = _raw_market_token_ids(market)
 
     outcome_prices = market.get("outcomePrices", [])
     if isinstance(outcome_prices, str):
@@ -1137,12 +1150,7 @@ async def fetch_snapshot_for_market(market: Optional[Dict[str, Any]]) -> Dict[st
     for _c in _cached_markets_by_tf.values():
         _cm = _c.get("market")
         if _cm and _cm is not market:
-            _raw_toks = _cm.get("clobTokenIds") or []
-            if isinstance(_raw_toks, str):
-                try:
-                    _raw_toks = json.loads(_raw_toks)
-                except Exception:
-                    _raw_toks = []
+            _raw_toks = _raw_market_token_ids(_cm)
             for _tok in _raw_toks:
                 if _tok and isinstance(_tok, str) and len(_tok) > 10 and _tok not in _all_toks:
                     _all_toks.append(_tok)

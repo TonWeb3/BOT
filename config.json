@@ -154,8 +154,8 @@
     "top_of_book": true
   },
   "auth": {
-    "username": "admin",
-    "password": "AHI2027"
+    "username": "dpapi:AQAAANCMnd8BFdERjHoAwE/Cl+sBAAAARTVDqclemEaQP+mkXFDPagAAAAAwAAAAUABvAGwAeQBtAGEAcgBrAGUAdABCAG8AdABQAHIAaQB2AGEAdABlAEsAZQB5AAAAEGYAAAABAAAgAAAAd+MshBNbeOwQC5sc+R5q214UwNUYZyRQXKFxjTJw3j8AAAAADoAAAAACAAAgAAAAtZ+bqiPePvZcpA3r8XWEqQdbdXneC8OZzWsiIy/pI/kQAAAAUPgnSKjebM/lAR0xt8M9W0AAAAAAMk/YYhAzT0ICqakRK6PN/XGfSiBsLSrCj9Dx8JP/cPAe4bfjqpRyt3t9ig+C6QM/A0QZvDoMq8HvpJQuRLJc",
+    "password": "scrypt:14KO8Tz7SORYAm48WR7UqQ==:ama/PJgiVtaWlXxt+jsHw8BF2syXzG+BTz+BhCKsWDY="
   },
   "halt": {
     "enabled": false,

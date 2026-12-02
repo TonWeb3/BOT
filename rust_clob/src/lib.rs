@@ -18,11 +18,13 @@ const DOMAIN_TYPE_STRING: &str = "EIP712Domain(string name,string version,uint25
 
 const CTF_EXCHANGE_NAME: &str = "Polymarket CTF Exchange";
 const CTF_EXCHANGE_VERSION: &str = "2";
+const CTF_EXCHANGE_VERSION_V3: &str = "3";
 const DEPOSIT_WALLET_NAME: &str = "DepositWallet";
 const DEPOSIT_WALLET_VERSION: &str = "1";
 
 const EXCHANGE_DEFAULT: &str = "0xE111180000d2663C0091e4f400237545B87B996B";
 const EXCHANGE_NEG_RISK: &str = "0xe2222d279d744050d28e00520010520000310F59";
+const EXCHANGE_V3: &str = "0xe3333700cA9d93003F00f0F71f8515005F6c00Aa";
 const BYTES32_ZERO_STR: &str = "0x0000000000000000000000000000000000000000000000000000000000000000";
 
 fn keccak256(data: &[u8]) -> [u8; 32] {
@@ -93,10 +95,15 @@ fn parse_u256_be(dec: &str) -> Result<[u8; 32], String> {
     Ok(out)
 }
 
-fn compute_domain_separator(chain_id: u64, verifying_contract: &[u8; 20]) -> [u8; 32] {
+/// Protocol V2 position IDs have bits 40..=103 (big-endian bytes 19..27) equal to zero.
+fn is_protocol_v2_token(token_id_be: &[u8; 32]) -> bool {
+    token_id_be[19..27].iter().all(|&b| b == 0) && token_id_be.iter().any(|&b| b != 0)
+}
+
+fn compute_domain_separator(chain_id: u64, version: &str, verifying_contract: &[u8; 20]) -> [u8; 32] {
     let domain_type_hash = keccak256(DOMAIN_TYPE_STRING.as_bytes());
     let name_hash = keccak256(CTF_EXCHANGE_NAME.as_bytes());
-    let version_hash = keccak256(CTF_EXCHANGE_VERSION.as_bytes());
+    let version_hash = keccak256(version.as_bytes());
 
     let mut buf = [0u8; 160];
     buf[0..32].copy_from_slice(&domain_type_hash);
@@ -125,6 +132,7 @@ struct RustClobState {
     base_url: String,
     domain_sep_default: [u8; 32],
     domain_sep_neg_risk: [u8; 32],
+    domain_sep_v3: [u8; 32],
     order_type_hash: [u8; 32],
     solady_type_hash: [u8; 32],
     deposit_name_hash: [u8; 32],
@@ -190,7 +198,9 @@ fn build_signed_order_internal(
     // word 11 (352..384) = builder  (0x00..00)
 
     let contents_hash = keccak256(&order_buf);
-    let app_domain_sep = if neg_risk {
+    let app_domain_sep = if is_protocol_v2_token(&token_id_be) {
+        &st.domain_sep_v3
+    } else if neg_risk {
         &st.domain_sep_neg_risk
     } else {
         &st.domain_sep_default
@@ -353,9 +363,11 @@ fn init_client(
 
     let ex_default_bytes = parse_address(EXCHANGE_DEFAULT).unwrap();
     let ex_neg_risk_bytes = parse_address(EXCHANGE_NEG_RISK).unwrap();
+    let ex_v3_bytes = parse_address(EXCHANGE_V3).unwrap();
 
-    let domain_sep_default = compute_domain_separator(chain_id, &ex_default_bytes);
-    let domain_sep_neg_risk = compute_domain_separator(chain_id, &ex_neg_risk_bytes);
+    let domain_sep_default = compute_domain_separator(chain_id, CTF_EXCHANGE_VERSION, &ex_default_bytes);
+    let domain_sep_neg_risk = compute_domain_separator(chain_id, CTF_EXCHANGE_VERSION, &ex_neg_risk_bytes);
+    let domain_sep_v3 = compute_domain_separator(chain_id, CTF_EXCHANGE_VERSION_V3, &ex_v3_bytes);
 
     let order_type_hash = keccak256(ORDER_TYPE_STRING.as_bytes());
     let solady_type_hash = keccak256(SOLADY_TYPE_STRING.as_bytes());
@@ -390,6 +402,7 @@ fn init_client(
         base_url: base_url.trim_end_matches('/').to_string(),
         domain_sep_default,
         domain_sep_neg_risk,
+        domain_sep_v3,
         order_type_hash,
         solady_type_hash,
         deposit_name_hash,
